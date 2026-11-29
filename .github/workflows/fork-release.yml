@@ -1,0 +1,152 @@
+name: Fork release · arm64-v8a
+
+# Builds the dev package from this fork, signed with the one stable key in
+# ALT_KEYSTORE_BASE64, and publishes the arm64-v8a APK to Releases.
+#
+# Every run stamps a higher versionCode, so each build installs over the
+# previous one without uninstalling and without signing in again. The first
+# install is the exception: builds made before this workflow were signed with a
+# fresh debug key on every run, so that one has to be removed once. From then
+# on the key never changes.
+#
+# The "dev" flavor is com.dev.bitchord, which sits next to the upstream prod
+# app instead of replacing it.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "versionName override (default: 1.10.1-fork.<run>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-arm64
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Signed dev release (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK components
+        run: |
+          SDKMANAGER="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "ndk;27.0.12077973" "cmake;3.22.1"
+          for pkg in "platforms;android-37" "platforms;android-36" "build-tools;37.0.0" "build-tools;36.0.0"; do
+            "$SDKMANAGER" --install "$pkg" >/dev/null 2>&1 || true
+          done
+
+      - name: Write local.properties
+        run: |
+          {
+            echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}"
+            echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}"
+            echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}"
+          } > local.properties
+
+      # ALT_KEYSTORE_BASE64 is the one long-lived key this fork already has.
+      # Never fall back to the debug key: a new one per run is exactly what
+      # made every previous build a reinstall.
+      - name: Write the signing key
+        env:
+          ALT_KEYSTORE_BASE64: ${{ secrets.ALT_KEYSTORE_BASE64 }}
+          ALT_STORE_PASSWORD: ${{ secrets.ALT_STORE_PASSWORD }}
+          ALT_KEY_ALIAS: ${{ secrets.ALT_KEY_ALIAS }}
+          ALT_KEY_PASSWORD: ${{ secrets.ALT_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ALT_KEYSTORE_BASE64" ]; then
+            echo "ALT_KEYSTORE_BASE64 is not set — refusing to publish an unsigned APK." >&2
+            exit 1
+          fi
+          echo "$ALT_KEYSTORE_BASE64" | base64 -d > fork-release.jks
+          {
+            echo "storeFile=fork-release.jks"
+            echo "storePassword=$ALT_STORE_PASSWORD"
+            echo "keyAlias=$ALT_KEY_ALIAS"
+            echo "keyPassword=$ALT_KEY_PASSWORD"
+          } > keystore.properties
+
+      - name: Stamp a version that always moves forward
+        run: |
+          CODE=$((1000 + GITHUB_RUN_NUMBER))
+          NAME="${{ inputs.version_name }}"
+          [ -n "$NAME" ] || NAME="1.10.1-fork.${GITHUB_RUN_NUMBER}"
+          echo "BITCHORD_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "BITCHORD_VERSION_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "FORK_VERSION=$NAME" >> "$GITHUB_ENV"
+
+      - run: chmod +x gradlew
+
+      - name: Build the signed dev release
+        run: ./gradlew :app:assembleDevRelease -Pbitchord.bundleWear=false -x lint -x test --stacktrace
+
+      - name: Verify the signature and package
+        run: |
+          APK="app/build/outputs/apk/dev/release/app-dev-arm64-v8a-release.apk"
+          test -f "$APK"
+          TOOLS="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/37.0.0"
+          "$TOOLS/apksigner" verify --print-certs "$APK"
+          "$TOOLS/aapt2" dump badging "$APK" | head -1
+
+      - name: Keep the APK as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitchord-fork-arm64-v8a
+          path: app/build/outputs/apk/dev/release/app-dev-arm64-v8a-release.apk
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK="app/build/outputs/apk/dev/release/app-dev-arm64-v8a-release.apk"
+          ASSET="BitChord-fork-arm64-v8a-${FORK_VERSION}.apk"
+          TAG="fork-arm64-${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK#$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$APK#$ASSET" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "BitChord fork $FORK_VERSION" \
+              --notes "Signed dev build (com.dev.bitchord) from ${GITHUB_SHA:0:7}. Installs over the previous fork build; no reinstall or sign-in needed." \
+              --prerelease
+          fi
+
+          # A rolling release with a stable URL for the newest build.
+          gh release view fork-arm64 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create fork-arm64 \
+                 --repo "$GITHUB_REPOSITORY" \
+                 --target "$GITHUB_SHA" \
+                 --title "BitChord fork · arm64-v8a (latest)" \
+                 --notes "The newest signed fork build. Every upload replaces the previous APK." \
+                 --prerelease
+          for old in $(gh release view fork-arm64 --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
+            gh release delete-asset fork-arm64 "$old" --repo "$GITHUB_REPOSITORY" --yes
+          done
+          gh release upload fork-arm64 "$APK#$ASSET" --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload build reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-release-build-reports
+          path: |
+            app/build/reports/
+            **/build/reports/
