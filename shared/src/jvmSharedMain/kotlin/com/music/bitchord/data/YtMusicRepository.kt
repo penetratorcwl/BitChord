@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -623,28 +624,58 @@ object YtMusicRepository {
      * #219 reported.
      *
      * [loadNext] is injectable so the pagination loop is unit-testable; the
-     * default reads through [moreSongs] and stops on a failed page rather
-     * than surfacing an error for a background sync. Cancellation is
-     * cooperative and the caller (a ViewModel scope in the app) decides when
-     * this outlives its usefulness.
+     * default reads through [moreSongs]. A page that answers null is retried
+     * after each of [retryWaitsMs], because the usual reason a page fails part
+     * way through a long collection is YouTube rate-limiting the burst of
+     * continuations — giving up on the first refusal left every track past that
+     * page reading as "not liked". Only when the retries are exhausted does the
+     * walk stop, and it reports that it did rather than pretending the list
+     * ended. Cancellation is cooperative and the caller (a ViewModel scope in
+     * the app) decides when this outlives its usefulness.
+     *
+     * [pageDelayMs] spaces out successful pages for the same reason. It is zero
+     * by default so tests stay fast; the app passes a small pause.
      *
      * Guards only against a token repeating — a page pointing back at one
      * already read, which would otherwise spin forever — rather than a page
      * count, since a genuinely large library is exactly what this exists to
      * keep reading.
+     *
+     * @return true when the continuation chain ran dry, false when a page could
+     *   not be read (or the feed pointed back at itself). Callers use it to
+     *   tell a complete sync from a partial one; ids from the pages already
+     *   read are seeded either way.
      */
     suspend fun syncLikedMusic(
         firstToken: String?,
+        pageDelayMs: Long = 0L,
+        retryWaitsMs: LongArray = longArrayOf(1_000L, 3_000L, 9_000L),
         loadNext: suspend (String) -> SongPage? = { moreSongs(it).getOrNull() },
-    ) {
-        if (firstToken == null) return
+    ): Boolean {
+        if (firstToken == null) return false
         val seen = HashSet<String>()
         var next: String? = firstToken
         while (next != null && seen.add(next)) {
-            val page = loadNext(next) ?: return
+            val page = readLikedPage(next, retryWaitsMs, loadNext) ?: return false
             LikeState.seedLiked(page.songs.mapTo(HashSet()) { it.videoId })
             next = page.continuation
+            if (next != null && pageDelayMs > 0) delay(pageDelayMs)
         }
+        return next == null
+    }
+
+    /** [loadNext], retried while it answers null; null when every attempt did. */
+    private suspend fun readLikedPage(
+        token: String,
+        retryWaitsMs: LongArray,
+        loadNext: suspend (String) -> SongPage?,
+    ): SongPage? {
+        loadNext(token)?.let { return it }
+        for (wait in retryWaitsMs) {
+            delay(wait)
+            loadNext(token)?.let { return it }
+        }
+        return null
     }
 
     /**

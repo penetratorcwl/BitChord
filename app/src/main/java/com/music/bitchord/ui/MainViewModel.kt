@@ -12,6 +12,8 @@ import com.music.bitchord.auth.profileId
 import com.music.bitchord.auth.sessionId
 import com.music.bitchord.auth.adjacentProfile
 import com.music.bitchord.data.AppUpdateChecker
+import com.music.bitchord.data.LibrarySnapshot
+import com.music.bitchord.data.LikedStore
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.LikeState
 import com.music.bitchord.data.YtMusicRepository
@@ -2084,11 +2086,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadLibrary() {
         if (!_signedIn.value) return
         val identity = listenerKey()
-        _library.value = UiState.Loading
+        // Paint what this listener last saw before the network answers. The
+        // playlists shelf — Liked Music with it — must not blink out on a cold
+        // start, and a failed refresh below keeps it rather than blanking the
+        // tab. The snapshot carries Liked Music's ids too, so hearts are right
+        // before the continuation sync has run.
+        if (identity != null && _library.value !is UiState.Success) {
+            LibrarySnapshot.load(identity)?.let { cached ->
+                _library.value = UiState.Success(cached)
+                LikeState.seedLiked(cached.likedSongs.mapTo(HashSet()) { it.videoId })
+            }
+        }
         viewModelScope.launch { fetchLibrary(identity) }
     }
 
     private suspend fun fetchLibrary(identity: String?) {
+        val previous = (_library.value as? UiState.Success)?.data
         val next = YtMusicRepository.library().fold(
             onSuccess = { page ->
                 // Liked Music is published with just its first page on the tab;
@@ -2096,10 +2109,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // this ViewModel's scope, so it is cancelled with the screen and
                 // a liked track past the first page still reads as liked.
                 page.likedContinuation?.let { token -> syncLikedMusic(identity, token) }
-                if (page.isEmpty) UiState.Error(text(R.string.library_empty))
-                else UiState.Success(page.copy(likedContinuation = null))
+                if (page.isEmpty) {
+                    // A fresh account or a feed that answered nothing: keep the
+                    // last page instead of showing an empty tab.
+                    previous?.let { UiState.Success(it) } ?: UiState.Error(text(R.string.library_empty))
+                } else {
+                    // A successful page whose playlists shelf came back empty
+                    // (the request can succeed with nothing in it) must not take
+                    // Liked Music's card away; the shelf we had is still right.
+                    val carried = previous?.shelves
+                        ?.firstOrNull { it.title == YtMusicRepository.PLAYLISTS_SHELF }
+                        ?.takeIf { shelf -> page.shelves.none { it.title == shelf.title } }
+                    val shelves = carried?.let { listOf(it) + page.shelves } ?: page.shelves
+                    // Likewise for the ids: an empty liked page is a failed
+                    // read, not an account that unliked everything.
+                    val liked = page.likedSongs.ifEmpty { previous?.likedSongs.orEmpty() }
+                    val merged = page.copy(likedSongs = liked, shelves = shelves, likedContinuation = null)
+                    identity?.let { LibrarySnapshot.save(it, merged) }
+                    UiState.Success(merged)
+                }
             },
-            onFailure = { UiState.Error(it.friendly()) },
+            onFailure = { error ->
+                // A failed refresh is not an empty library: the cards that were
+                // there a moment ago stay, and the next refresh replaces them.
+                previous?.let { UiState.Success(it) } ?: UiState.Error(error.friendly())
+            },
         )
         if (identity == listenerKey()) _library.value = next
     }
@@ -2120,7 +2154,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun syncLikedMusic(identity: String?, token: String) {
         likedSyncJob?.cancel()
         likedSyncJob = viewModelScope.launch {
-            YtMusicRepository.syncLikedMusic(token) { next ->
+            // A small pause between pages: a burst of continuations is what
+            // gets a long collection rate-limited, and a rate-limited page is
+            // what used to end the walk early. The repository retries a page a
+            // few times on top of this, and [LikedStore] keeps what was already
+            // read, so a partial run still leaves those hearts filled.
+            YtMusicRepository.syncLikedMusic(token, pageDelayMs = 200L) { next ->
                 if (identity != listenerKey()) null else YtMusicRepository.moreSongs(next).getOrNull()
             }
         }
@@ -3609,6 +3648,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // identity that was active before validation succeeded.
             StreamResolver.onSessionChanged()
             if (wasSignedIn) clearListenerState()
+            LikedStore.bind(accountId, profile.profileId)
             reloadForAccount()
             loadChannels(force = true)
             onComplete(true)
@@ -3651,6 +3691,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _selectedChannelName.value = profile.name
         StreamResolver.onSessionChanged()
         clearListenerState(restoreCached = true)
+        LikedStore.bind(accountId, profile.profileId)
         reloadForAccount()
     }
 
@@ -3725,6 +3766,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _signedIn.value = AuthStore.hasApiSid(session.cookie)
                 StreamResolver.onSessionChanged()
                 clearListenerState(restoreCached = true)
+                LikedStore.bind(targetAccountId, profile.profileId)
                 reloadForAccount()
                 authStore.clearTransition()
             } catch (e: Throwable) {
@@ -3895,6 +3937,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // them would show the next signed-in user someone else's hearts.
         likedSyncJob?.cancel()
         LikeState.clear()
+        LikedStore.bind(null, null)
         _playlists.value = emptyList()
         _playlistOwned.value = emptyMap()
         ownershipInFlight.clear()

@@ -15,6 +15,7 @@ import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -155,14 +156,34 @@ class LikedMusicSyncTest {
         val pages = LinkedHashMap<String, SongPage>()
         pages["t0"] = SongPage(songs = songs(3, 0), continuation = "t1")
 
-        YtMusicRepository.syncLikedMusic("t0") {
+        val complete = YtMusicRepository.syncLikedMusic("t0", retryWaitsMs = longArrayOf()) {
             // Once the continuation to t1 is refused, the loop ends quietly —
             // like the default `moreSongs(it).getOrNull()` returning null on a
             // failed request. IDs already seeded stay put.
             if (it == "t1") null else pages[it]
         }
 
+        assertFalse(complete)
         assertEquals(setOf("v0", "v1", "v2"), LikeState.overrides.value.keys)
+    }
+
+    @Test
+    fun `a page that fails once is retried instead of ending the walk`() = runBlocking {
+        LikeState.clear()
+        val pages = LinkedHashMap<String, SongPage>()
+        pages["t0"] = SongPage(songs = songs(3, 0), continuation = "t1")
+        pages["t1"] = SongPage(songs = songs(3, 3), continuation = null)
+        var t1Attempts = 0
+
+        // The first read of t1 fails, the retry answers. A rate-limited page
+        // part way through a long collection must not cost every id behind it.
+        val complete = YtMusicRepository.syncLikedMusic("t0", retryWaitsMs = longArrayOf(0L)) {
+            if (it == "t1" && t1Attempts++ == 0) null else pages[it]
+        }
+
+        assertTrue(complete)
+        assertEquals(2, t1Attempts)
+        assertEquals(setOf("v0", "v1", "v2", "v3", "v4", "v5"), LikeState.overrides.value.keys)
     }
 
     @Test

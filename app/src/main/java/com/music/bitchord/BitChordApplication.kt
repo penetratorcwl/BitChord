@@ -18,6 +18,8 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import okhttp3.OkHttpClient
 import com.music.bitchord.auth.AuthStore
 import com.music.bitchord.data.DebugLog
+import com.music.bitchord.data.LibrarySnapshot
+import com.music.bitchord.data.LikedStore
 import com.music.bitchord.data.YouTubeThumbnailFallback
 import com.music.bitchord.data.lyrics.LyricsTranslation
 import androidx.appcompat.app.AppCompatDelegate
@@ -151,6 +153,14 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             CoroutineScope(Dispatchers.IO).launch { Innertube.ensureSessionScope() }
         }
         AppSettings.init(this, authStore)
+        // The listener's liked ids, before any screen or the playback service
+        // can read a heart. Without this a restart forgot every like past the
+        // library's first page, and a long collection read mostly unliked.
+        LikedStore.init(this, authStore)
+        // The Library tab's last page, so its playlists shelf (and Liked Music
+        // on it) is there before the network answers, and a failed refresh does
+        // not blank the tab.
+        LibrarySnapshot.init(this)
         // The durable scrobble queue: it has to be open before the first listen
         // can be accepted, and delivery starts from the flush below.
         ScrobbleRetry.install(this)
