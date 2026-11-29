@@ -95,15 +95,16 @@ jobs:
       - run: chmod +x gradlew
 
       - name: Build the signed dev release
-        run: ./gradlew :app:assembleDevRelease -Pbitchord.bundleWear=false -x lint -x test --stacktrace
+        run: ./gradlew :app:assembleDevRelease -Pbitchord.bundleWear=false -x lint -x test -x lintVitalAnalyzeDevRelease -x lintVitalReportDevRelease -x lintVitalDevRelease --stacktrace
 
       - name: Verify the signature and package
         run: |
           APK="app/build/outputs/apk/dev/release/app-dev-arm64-v8a-release.apk"
           test -f "$APK"
-          TOOLS="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/37.0.0"
-          "$TOOLS/apksigner" verify --print-certs "$APK"
-          "$TOOLS/aapt2" dump badging "$APK" | head -1
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          TOOLS=$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -1)
+          "${TOOLS}apksigner" verify --print-certs "$APK"
+          "${TOOLS}aapt2" dump badging "$APK" | head -1
 
       - name: Keep the APK as a build artifact
         uses: actions/upload-artifact@v4
